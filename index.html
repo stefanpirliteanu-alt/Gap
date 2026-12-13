@@ -59,7 +59,7 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&
 const LS={get:(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
 // Parametri din Wheatcroft (2020), Anexa A (2017/18) și Tabelul 8
 const P={sc:{lam:.436,f1:.493,f2:.546,a:-2.4287,b1:.0070,b2:3.8912},s:{lam:.437,f1:.496,f2:.566,a:-2.3009,b1:.0070,b2:3.8969}};
-let day=0,ev=[],lgNames={},fav=LS.get("fav",[]),res={};
+let day=0,ev=[],lgNames={},fav=LS.get("fav",[]),res={},busy=new Set(),open=new Set();
 const cfg=LS.get("cfg",{tok:"",inp:"sc",term:"exp",minG:6,edge:2});
 for(const k in cfg)$(k).value=cfg[k];
 $("gear").onclick=()=>$("set").classList.toggle("open");
@@ -87,12 +87,14 @@ async function load(){
     if(!Object.keys(lgNames).length){lgNames=LS.get("lgNames",{});if(!Object.keys(lgNames).length){(await all("leagues/")).forEach(l=>lgNames[l.id]=[l.name,l.country?.name||l.country||""]);LS.set("lgNames",lgNames)}}
     ev=(await all(`events/?date_from=${ymd(day)}&date_to=${ymd(day)}`)).filter(e=>!["cancelled","postponed"].includes(e.status));
     log(ev.length+" meciuri. Se calculează automat…");render();
-    for(const s of new Set(ev.map(e=>e.season_id).filter(Boolean)))await calc(s);
+    const lg=id=>fav.includes(ev.find(e=>e.season_id===id).league_id),ss=[...new Set(ev.map(e=>e.season_id).filter(Boolean))].sort((a,b)=>lg(b)-lg(a));
+    for(const s of ss)await calc(s);
   }catch(e){log("");$("list").innerHTML=`<p class="msg">${esc(e.message)}</p>`}
 }
 
 async function calc(season){
   const c=P[cfg.inp],ms=ev.filter(e=>e.season_id===season);
+  busy.add(season);render();
   try{
     log("Se descarcă istoricul sezonului…");
     const fin=(await all(`events/?season_id=${season}&status=finished`)).sort((a,b)=>a.event_date.localeCompare(b.event_date));
@@ -116,15 +118,15 @@ async function calc(season){
     await pool(ms,async e=>{
       const h=R[e.home_team_id],a=R[e.away_team_id],o={};
       const q=snap[e.id]||(h&&a?{eH:(h.Ha+a.Ad)/2,eA:(a.Aa+h.Hd)/2,sm:h.Ha+h.Hd+a.Aa+a.Ad,gh:G[e.home_team_id]||0,ga:G[e.away_team_id]||0}:null);
-      if(!q){res[e.id]={none:1};return}
+      if(!q){res[e.id]={none:1};render();return}
       try{Object.assign(o,(await api(`events/${e.id}/odds/`)).odds||{})}catch(x){}
       const eH=q.eH,eA=q.eA,pr=cfg.term==="sum"?q.sm:eH+eA;
       const x={eH,eA,oO:o.over_25_goals,oU:o.under_25_goals,few:q.gh<cfg.minG||q.ga<cfg.minG};
       if(x.oO){x.r=1/x.oO;x.p=1/(1+Math.exp(-(c.a+c.b1*pr+c.b2*x.r)))}
-      res[e.id]=x});
+      res[e.id]=x;render()});
     log(`Calculat din ${used.length} meciuri terminate.`);
   }catch(e){log(e.message)}
-  render();
+  busy.delete(season);render();
 }
 
 const pc=v=>(v*100).toFixed(1)+"%";
@@ -138,7 +140,7 @@ function render(){
     g[k].sort((a,b)=>a.event_date.localeCompare(b.event_date)).map(e=>{
       const x=res[e.id],t=new Date(e.event_date).toLocaleTimeString("ro-RO",{hour:"2-digit",minute:"2-digit"});
       const done=e.status==="finished"&&e.home_score!=null,tot=done?e.home_score+e.away_score:0,sc=done?`${e.home_score}-${e.away_score}`:t;
-      let win,pill='<span class="pill">—<small>necalculat</small></span>',det="";
+      let win,pill=`<span class="pill">—<small>${busy.has(e.season_id)?"se calculează…":"în așteptare"}</small></span>`,det="";
       if(x?.none)pill='<span class="pill">—<small>fără istoric</small></span>';
       else if(x&&!x.p)pill='<span class="pill">—<small>fără cotă</small></span>';
       else if(x){const vo=x.p-x.r>ed,vu=x.oU&&(1-x.p)-1/x.oU>ed,cls=x.few?"":vo?"o":vu?"u":"";
@@ -148,11 +150,11 @@ function render(){
         det=`<div class="det"><div class="k"><div><span>Presiune gazde</span>${x.eH.toFixed(1)}</div><div><span>Presiune oaspeți</span>${x.eA.toFixed(1)}</div><div><span>Presiune totală</span>${(x.eH+x.eA).toFixed(1)}</div>
         <div><span>Model Over / Under</span>${pc(x.p)} / ${pc(1-x.p)}</div><div><span>Cota corectă O / U</span>${(1/x.p).toFixed(2)} / ${(1/(1-x.p)).toFixed(2)}</div><div><span>Cota piață O / U</span>${x.oO} / ${x.oU??"—"}</div>
         <div><span>Impl. piață Over</span>${pc(x.r)}</div><div><span>Kelly Over</span>${kO>0?pc(kO):"—"}</div><div><span>Kelly Under</span>${kU>0?pc(kU):"—"}</div></div></div>`}
-      return `<div class="m"><button class="row"><div class="tm"><div>${esc(e.home_team)}</div><div>${esc(e.away_team)}</div></div><span class="t">${esc(sc)}${done?`<small style="display:block;text-align:right;font-size:12px">${tot>2.5?"Over":"Under"}</small>`:""}</span>${pill}</button>${det}</div>`}).join("")}</section>`}).join("");
+      return `<div class="m${open.has(e.id)?" open":""}" data-id="${e.id}"><button class="row"><div class="tm"><div>${esc(e.home_team)}</div><div>${esc(e.away_team)}</div></div><span class="t">${esc(sc)}${done?`<small style="display:block;text-align:right;font-size:12px">${tot>2.5?"Over":"Under"}</small>`:""}</span>${pill}</button>${det}</div>`}).join("")}</section>`}).join("");
   $("sum").textContent=n?`Semnale pe meciuri jucate: ${n}, câștigate ${w}, profit ${pf>=0?"+":""}${pf.toFixed(2)} unități (miză 1)`:"";
 }
 $("list").onclick=async e=>{
   const s=e.target.closest(".star");if(s){const l=+s.dataset.l;fav=fav.includes(l)?fav.filter(x=>x!==l):[...fav,l];LS.set("fav",fav);render();return}
-  const r=e.target.closest(".row");if(r)r.parentElement.classList.toggle("open")};
+  const r=e.target.closest(".row");if(r){const m=r.parentElement;m.classList.toggle("open");m.classList.contains("open")?open.add(+m.dataset.id):open.delete(+m.dataset.id)}};
 load();setInterval(()=>cfg.tok&&load(),15*60*1000);
 </script></body></html>
